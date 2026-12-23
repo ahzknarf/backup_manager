@@ -18,7 +18,7 @@ import tempfile
 import time
 from urllib.parse import quote
 
-VERSION = '0.6.0'
+VERSION = '0.7.0'
 LOCK_FILE = '.backup-manager.lock'
 SIDECARS = ('-wal', '-shm', '-journal')
 
@@ -244,8 +244,9 @@ def load_config(root, profile=None):
         if not isinstance(d, dict) or d.get('type') != 'sqlite':
             raise BackupError('MVP supports type: sqlite only')
         if d.keys() - {'type', 'source', 'snapshot', 'method', 'restore_mode',
-                       'restore_uid', 'restore_gid', 'timeout_seconds', 'required_tables'}:
+                       'restore_uid', 'restore_gid', 'timeout_seconds', 'required_tables', 'dedup'}:
             raise BackupError('Unknown SQLite setting')
+        dedup_mode(d)
         tables = d.get('required_tables', [])
         if not isinstance(tables, list) or any(not isinstance(name, str) or not name.strip() for name in tables):
             raise BackupError('required_tables must be a list of nonempty table names')
@@ -359,9 +360,10 @@ def sqlite_integrity(db, *, deadline=None, standalone=False, spec=None, strict=F
     finally:
         conn.close()
 
-def temporary_in_parent(path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=path.parent)
+def temporary_in_parent(path, *, analyze=False):
+    if not analyze:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=None if analyze else path.parent)
     os.close(fd)
     # VACUUM INTO accepts an empty existing file. Keep mkstemp's 0600 mode
     # and reserved name while SQLite writes potentially sensitive contents.
@@ -375,7 +377,51 @@ def durable_replace(source, target):
     finally:
         os.close(fd)
 
-def backup_db(root, spec):
+def dedup_mode(spec):
+    mode = section(spec, 'dedup', {'mode'}).get('mode', 'sqlite_header')
+    if mode is False:
+        mode = 'off'
+    if mode not in ('off', 'binary', 'sqlite_header'):
+        raise BackupError('dedup.mode must be off, binary or sqlite_header')
+    return mode
+
+def snapshot_difference(previous, candidate, deadline):
+    if previous.stat().st_size != candidate.stat().st_size:
+        return 'size_changed'
+    reason = 'identical'
+    with previous.open('rb') as old, candidate.open('rb') as new:
+        first, second = old.read(100), new.read(100)
+        if first != second:
+            if (len(first) != 100 or len(second) != 100
+                    or first[24:28] != first[92:96] or second[24:28] != second[92:96]
+                    or first[:24] != second[:24] or first[28:92] != second[28:92]
+                    or first[96:] != second[96:]):
+                return 'header_changed'
+            reason = 'sqlite_header_only'
+        while True:
+            deadline.check()
+            block = old.read(1024 * 1024)
+            if block != new.read(1024 * 1024):
+                return 'content_changed'
+            if not block:
+                return reason
+
+def snapshot_decision(target, temp, spec, deadline, analyze):
+    mode = dedup_mode(spec)
+    if not target.is_file():
+        return False, 'missing'
+    if target.is_symlink() or target.stat().st_nlink != 1:
+        return False, 'linked_snapshot'
+    if mode == 'off' and not analyze:
+        return False, 'dedup_disabled'
+    reason = snapshot_difference(target, temp, deadline)
+    reuse = mode != 'off' and (reason == 'identical' or
+                               (mode == 'sqlite_header' and reason == 'sqlite_header_only'))
+    if reason == 'sqlite_header_only':
+        sqlite_integrity(target, deadline=deadline, standalone=True, spec=spec)
+    return reuse, reason
+
+def backup_db(root, spec, *, analyze=False):
     source = relative_path(root, spec['source'])
     target = relative_path(root, spec['snapshot'])
     if not source.is_file():
@@ -384,7 +430,7 @@ def backup_db(root, spec):
         raise BackupError(f'Snapshot has active sidecars; refusing replacement: {target}')
     sqlite_header(source)
     deadline = Deadline(spec.get('timeout_seconds', 300))
-    temp = temporary_in_parent(target)
+    temp = temporary_in_parent(target, analyze=analyze)
     method = spec.get('method', 'vacuum')
     try:
         # Source connection is read-only and receives a consistent SQLite snapshot.
@@ -402,6 +448,15 @@ def backup_db(root, spec):
         finally:
             conn.close()
         sqlite_integrity(temp, deadline=deadline, standalone=True, spec=spec)
+        reuse, reason = snapshot_decision(target, temp, spec, deadline, analyze)
+        deadline.check()
+        if any(present(target.with_name(target.name + suffix)) for suffix in SIDECARS):
+            raise BackupError(f'Snapshot sidecar appeared during backup: {target}')
+        detail = f'{spec["source"]} -> {spec["snapshot"]} reason={reason} bytes={temp.stat().st_size}'
+        if analyze or reuse:
+            action = 'reuse' if reuse else 'replace'
+            log(f'DIFF: action={action} {detail}' if analyze else f'BACKUP SKIP: {detail}')
+            return reuse
         if target.is_file():
             os.chmod(temp, target.stat().st_mode & 0o777)
         else:
@@ -412,7 +467,8 @@ def backup_db(root, spec):
         if any(present(target.with_name(target.name + suffix)) for suffix in SIDECARS):
             raise BackupError(f'Snapshot sidecar appeared during backup: {target}')
         durable_replace(temp, target)
-        log(f'BACKUP OK: {spec["source"]} -> {spec["snapshot"]}')
+        log(f'BACKUP OK: {detail}')
+        return False
     except sqlite3.Error:
         deadline.check()
         raise
@@ -420,15 +476,24 @@ def backup_db(root, spec):
         if temp.exists():
             temp.unlink()
 
-def backup_all(root, cfg):
+def backup_all(root, cfg, *, analyze=False):
     failures = []
-    for spec in cfg.get('databases', []):
+    reused = 0
+    databases = cfg.get('databases', [])
+    for spec in databases:
         try:
-            backup_db(root, spec)
+            if backup_db(root, spec, analyze=analyze):
+                reused += 1
         except Exception as e:
-            log(f'BACKUP FAILED: {spec.get("source")}: {e}')
+            log(f'{"DIFF" if analyze else "BACKUP"} FAILED: {spec.get("source")}: {e}')
             failures.append(str(e))
+    if databases:
+        label = 'DIFF PLAN' if analyze else 'BACKUP SUMMARY'
+        log(f'{label}: checked={len(databases)} reused={reused} '
+            f'updated={len(databases) - reused - len(failures)} failed={len(failures)}')
     if failures:
+        if analyze:
+            raise BackupError(f'{len(failures)} database comparison(s) failed')
         raise BackupError(f'{len(failures)} database backup(s) failed; skipping Git commit')
 
 def compose_command(root, cfg):
@@ -987,6 +1052,7 @@ def main():
     parser.add_argument('--version', action='version', version=VERSION)
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('backup', help='SQLite snapshot + optional Git commit and push')
+    sub.add_parser('diff', help='Compare fresh SQLite snapshots without replacing files or pushing')
     p = sub.add_parser('restore', help='Restore only missing databases, no overwrites')
     p.add_argument('--dry-run', action='store_true')
     sub.add_parser('up', help='Restore missing DBs, then docker compose up -d')
@@ -1002,15 +1068,21 @@ def main():
     with repository_lock(root, timeout=args.lock_timeout):
         cfg = load_config(root, args.profile)
         log(f'{args.command.upper()} repo={root}')
-        if cfg.get('dependencies') and args.command in ('backup', 'check'):
+        if cfg.get('dependencies') and args.command in ('backup', 'check', 'diff'):
             with ExitStack() as stack:
                 repositories = list(repository_tree(root, cfg, stack, args.lock_timeout))
                 if args.command == 'backup':
                     backup_tree(repositories)
+                elif args.command == 'diff':
+                    for path, config in repositories:
+                        log(f'DIFF repo={path}')
+                        backup_all(path, config, analyze=True)
                 else:
                     for path, config in repositories:
                         log(f'CHECK repo={path}')
                         check_all(path, config, strict=args.strict)
+        elif args.command == 'diff':
+            backup_all(root, cfg, analyze=True)
         elif args.command == 'backup':
             head = git_preflight(root, cfg)
             backup_all(root, cfg)

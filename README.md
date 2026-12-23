@@ -1,8 +1,27 @@
-# Backup Manager v0.6.0
+# Backup Manager v0.7.0
 
 集中维护的 SQLite 备份、恢复与 Docker Compose 管理工具。每个服务目录只维护一个备份配置 `.backup.yaml`，通过统一 HTTP 入口执行；运行库、快照、Compose 文件和 Git 凭据由服务本身提供。
 
 支持 Linux / macOS、Python 3.10+、Git 2.25+ 和 Docker Compose v2。Python 依赖见 `requirements.txt`。`vacuum` 方法需要 SQLite 3.27+；较旧的 SQLite 可使用 `backup_api`。
+
+## SQLite 快照去重
+
+v0.7.0 默认对每个数据库启用 `sqlite_header`，已有配置可直接使用。`backup` 仍然生成完整临时快照并检查必需表和 `quick_check`，随后按 1 MiB 分块比较。复用时保留原文件和修改时间，其他文件仍会正常参与 Git 备份。此功能不清理历史，也不会忽略审计表、时间戳或任何业务字段。
+
+| `databases[].dedup.mode` | 复用条件 |
+| --- | --- |
+| `sqlite_header` | 内容相同，或仅偏移 24–27 和 92–95 的计数器有差异。后一种情况下要求每份文件内两个计数器相等，旧快照也通过独立校验 |
+| `binary` | 所有字节相同 |
+| `"off"` | 每次替换，沿用 v0.6.0 行为 |
+
+```bash
+python3 backup.py --repo /path/to/service diff
+python3 backup.py --repo /path/to/shared --profile tcsg diff
+```
+
+`diff` 按当前配置预演数据库备份，使用仓库锁和系统临时目录，不替换快照，不执行 Git 同步或部署。有依赖时逐仓库分析。发现差异仍返回 0，操作失败返回非零。需要预留单份临时快照的空间。
+
+日志中 `action=reuse` 表示可以复用，`action=replace` 表示需要写入。`identical` 为字节相同，`sqlite_header_only` 为仅计数器不同，`header_changed` 表示发现其他文件头变化或计数器不匹配。比较在发现足以决定替换的差异时停止，不会输出记录内容。`DIFF PLAN` 汇总预计数量，`BACKUP SUMMARY` 汇总实际数量。
 
 ## 多台机器共用一个分支
 
@@ -95,6 +114,7 @@ databases:
     source: data/app.db
     snapshot: backups/app.db
     method: vacuum               # vacuum 或 backup_api
+    dedup: {mode: sqlite_header} # 可选，默认 sqlite_header
     required_tables: [items]     # 可选，按实际表名填写，区分大小写
     timeout_seconds: 300         # 每个数据库备份的 SQLite 操作时间预算
     restore_mode: '0600'

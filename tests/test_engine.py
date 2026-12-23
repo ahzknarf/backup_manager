@@ -43,6 +43,95 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
+    def test_repeat_preserves_snapshot_and_reports_reuse(self):
+        for method in ('vacuum', 'backup_api'):
+            self.config['databases'][0]['method'] = method
+            self.save()
+            self.tool('backup')
+            original = self.snapshot.stat()
+            output = self.tool('backup')
+            self.assertIn('reason=identical', output)
+            self.assertIn('checked=1 reused=1 updated=0 failed=0', output)
+            self.assertEqual(original.st_ino, self.snapshot.stat().st_ino)
+            self.assertEqual(original.st_mtime_ns, self.snapshot.stat().st_mtime_ns)
+
+    def test_counter_only_and_binary_mode(self):
+        self.tool('backup')
+        original = self.snapshot.read_bytes()
+        changed = bytearray(original)
+        changed[27] ^= 1
+        changed[95] ^= 1
+        self.snapshot.write_bytes(changed)
+        self.assertIn('reason=sqlite_header_only', self.tool('diff'))
+        self.assertIn('BACKUP SKIP', self.tool('backup'))
+        self.assertEqual(self.snapshot.read_bytes(), changed)
+        self.config['databases'][0]['dedup'] = {'mode': 'binary'}
+        self.save()
+        self.assertIn('updated=1', self.tool('backup'))
+        self.assertEqual(self.snapshot.read_bytes(), original)
+
+    def test_unpaired_counter_and_other_header_fields_are_replaced(self):
+        self.tool('backup')
+        original = self.snapshot.read_bytes()
+        for offset in (27, 95, 63, 99):
+            changed = bytearray(original)
+            changed[offset] ^= 1
+            self.snapshot.write_bytes(changed)
+            self.assertIn('reason=header_changed', self.tool('backup'))
+            self.assertEqual(self.snapshot.read_bytes(), original)
+
+    def test_counter_change_cannot_hide_late_page_change(self):
+        with sqlite3.connect(self.source) as connection:
+            connection.execute('insert into items values (zeroblob(2200000))')
+        connection.close()
+        self.tool('backup')
+        original = self.snapshot.read_bytes()
+        changed = bytearray(original)
+        for offset in (27, 95, -1):
+            changed[offset] ^= 1
+        self.snapshot.write_bytes(changed)
+        self.assertIn('reason=content_changed', self.tool('backup'))
+        self.assertEqual(self.snapshot.read_bytes(), original)
+
+    def test_diff_does_not_publish_or_replace(self):
+        self.assertIn('reason=missing', self.tool('diff'))
+        self.assertFalse(self.snapshot.exists())
+        self.tool('backup')
+        original = self.snapshot.read_bytes()
+        with sqlite3.connect(self.source) as connection:
+            connection.execute("update items set value='modified'")
+        connection.close()
+        self.config['git'] = {'enabled': True}
+        self.save()
+        self.assertIn('action=replace', self.tool('diff'))
+        self.assertEqual(self.snapshot.read_bytes(), original)
+        self.config['git']['enabled'] = False
+        self.save()
+        self.assertIn('updated=1', self.tool('backup'))
+        self.assertNotEqual(self.snapshot.read_bytes(), original)
+
+    def test_disabled_and_invalid_dedup(self):
+        self.tool('backup')
+        spec = self.config['databases'][0]
+        for mode in ('off', False):
+            spec['dedup'] = {'mode': mode}
+            self.save()
+            self.assertIn('reason=dedup_disabled', self.tool('backup'))
+        for invalid in (True, {'mode': True}, {'mode': 'logical'}, {'ignore_tables': []}):
+            spec['dedup'] = invalid
+            self.save()
+            self.assertIn('dedup', self.tool('backup', expected=1))
+
+    def test_sidecar_created_during_comparison_blocks_reuse(self):
+        self.tool('backup')
+        sidecar = self.snapshot.with_name('snapshot.db-wal')
+        def compare(*args):
+            sidecar.touch()
+            return 'identical'
+        with mock.patch.object(bm, 'snapshot_difference', side_effect=compare):
+            with self.assertRaisesRegex(bm.BackupError, 'sidecar'):
+                bm.backup_db(self.root, self.config['databases'][0])
+
     def test_required_tables_protect_snapshot_and_restore(self):
         self.tool('backup')
         previous = self.snapshot.read_bytes()
@@ -199,7 +288,7 @@ class EngineTests(unittest.TestCase):
     def test_repository_lock_blocks_every_command_before_mutation(self):
         original = self.source.read_bytes()
         with bm.repository_lock(self.root):
-            for command in ('backup', 'restore', 'up', 'down', 'check'):
+            for command in ('backup', 'restore', 'up', 'down', 'check', 'diff'):
                 with self.subTest(command=command):
                     self.assertIn('locked', self.tool(command, expected=1))
             self.assertIn('locked', self.tool('--lock-timeout', '0.05', 'backup', expected=1))
