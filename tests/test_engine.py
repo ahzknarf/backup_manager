@@ -77,8 +77,70 @@ class EngineTests(unittest.TestCase):
             changed = bytearray(original)
             changed[offset] ^= 1
             self.snapshot.write_bytes(changed)
-            self.assertIn('reason=header_changed', self.tool('backup'))
+            reason = 'user_version_changed' if offset == 63 else 'header_changed'
+            self.assertIn('reason=' + reason, self.tool('backup'))
             self.assertEqual(self.snapshot.read_bytes(), original)
+
+    def test_detailed_diff_counts_by_key_without_values(self):
+        self.assertIn('reason=missing', self.tool('diff', '--details'))
+        self.assertFalse(self.snapshot.exists())
+        connection = sqlite3.connect(self.source)
+        self.addCleanup(connection.close)
+        connection.executescript("""
+            CREATE TABLE "odd""table"(a TEXT, b INTEGER, val BLOB, PRIMARY KEY(a,b)) WITHOUT ROWID;
+            INSERT INTO "odd""table" VALUES ('private',1,1),('private',2,3);
+            CREATE TABLE obsolete(id INTEGER);
+        """)
+        self.tool('backup')
+        original = self.snapshot.read_bytes()
+        connection.executescript("""
+            UPDATE "odd""table" SET val=1.0 WHERE b=1;
+            DELETE FROM "odd""table" WHERE b=2;
+            INSERT INTO "odd""table" VALUES ('private',3,x'AB');
+            UPDATE items SET value='private';
+            DROP TABLE obsolete;
+            CREATE TABLE fresh(name TEXT);
+        """)
+        output = self.tool('diff', '--details')
+        self.assertIn('changed_pages=', output)
+        self.assertIn('SCHEMA: changed=True', output)
+        self.assertIn(r'TABLE "odd\"table": added=1 deleted=1 updated=1', output)
+        self.assertIn('TABLE "items": added=0 deleted=0 updated=1', output)
+        self.assertIn('TABLE "obsolete": removed', output)
+        self.assertIn('TABLE "fresh": added', output)
+        self.assertNotIn('private', output)
+        self.assertEqual(original, self.snapshot.read_bytes())
+        self.assertNotIn('PAGES:', self.tool('diff'))
+        self.assertNotIn('TABLE ', self.tool('backup'))
+        self.assertIn('changed_pages=0', self.tool('diff', '--details'))
+
+    def test_freelist_reason_preserves_backup_decision(self):
+        self.config['databases'][0]['method'] = 'backup_api'
+        self.save()
+        connection = sqlite3.connect(self.source)
+        self.addCleanup(connection.close)
+        connection.execute('insert into items values (zeroblob(90000))')
+        connection.commit()
+        self.tool('backup')
+        connection.execute('delete from items where rowid=2')
+        connection.commit()
+        output = self.tool('diff', '--details')
+        self.assertIn('reason=freelist_changed', output)
+        self.assertIn('freelist_pages=0->', output)
+        self.assertIn('deleted=1', output)
+        self.assertIn('updated=1', self.tool('backup'))
+        self.assertIn('action=reuse', self.tool('diff', '--details'))
+
+    def test_header_reasons_do_not_allow_reuse(self):
+        self.tool('backup')
+        original = self.snapshot.read_bytes()
+        for offset, reason in ((17, 'page_size'), (31, 'page_count'), (35, 'freelist'),
+                               (39, 'freelist'), (43, 'schema'), (63, 'user_version')):
+            changed = bytearray(original)
+            changed[offset] ^= 1
+            self.snapshot.write_bytes(changed)
+            self.assertIn('reason=' + reason + '_changed', self.tool('backup'))
+            self.assertEqual(original, self.snapshot.read_bytes())
 
     def test_counter_change_cannot_hide_late_page_change(self):
         with sqlite3.connect(self.source) as connection:

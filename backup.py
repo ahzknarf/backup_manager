@@ -18,7 +18,7 @@ import tempfile
 import time
 from urllib.parse import quote
 
-VERSION = '0.7.0'
+VERSION = '0.7.1'
 LOCK_FILE = '.backup-manager.lock'
 SIDECARS = ('-wal', '-shm', '-journal')
 
@@ -385,18 +385,110 @@ def dedup_mode(spec):
         raise BackupError('dedup.mode must be off, binary or sqlite_header')
     return mode
 
+def header_reason(first, second):
+    if len(first) == len(second) == 100 and first[:16] == second[:16]:
+        for start, end, reason in ((16, 18, 'page_size'), (40, 44, 'schema'),
+                                   (60, 64, 'user_version'), (28, 32, 'page_count'),
+                                   (32, 40, 'freelist')):
+            if first[start:end] != second[start:end]:
+                return reason + '_changed'
+    return 'header_changed'
+
+def table_rows(connection, table, deadline):
+    quoted = '"' + table.replace('"', '""') + '"'
+    columns = connection.execute(f'PRAGMA table_info({quoted})').fetchall()
+    names = {column[1].lower() for column in columns}
+    primary = sorted((column for column in columns if column[5]), key=lambda item: item[5])
+    if primary and all(column[3] for column in primary):
+        keys = ['"' + column[1].replace('"', '""') + '"' for column in primary]
+    else:
+        keys = [name for name in ('rowid', '_rowid_', 'oid') if name not in names][:1]
+        if not keys:
+            raise sqlite3.OperationalError('No usable row key')
+    order = ', '.join(key + ' COLLATE BINARY' for key in keys)
+    cursor = connection.execute(f'SELECT {", ".join(keys)}, * FROM {quoted} ORDER BY {order}')
+    for row in cursor:
+        deadline.check()
+        key = tuple((0 if value is None else 1 if isinstance(value, (int, float))
+                     else 2 if isinstance(value, str) else 3, value) for value in row[:len(keys)])
+        yield key, tuple((type(value), value) for value in row[len(keys):])
+
+def table_counts(old, new, table, deadline):
+    before, after = (table_rows(conn, table, deadline) for conn in (old, new))
+    left, right = next(before, None), next(after, None)
+    added = deleted = updated = 0
+    while left or right:
+        if not right or (left and left[0] < right[0]):
+            deleted += 1
+            left = next(before, None)
+        elif not left or right[0] < left[0]:
+            added += 1
+            right = next(after, None)
+        else:
+            updated += left[1] != right[1]
+            left, right = next(before, None), next(after, None)
+    return added, deleted, updated
+
+def snapshot_details(previous, candidate, deadline):
+    with ExitStack() as stack:
+        def connect(path):
+            conn = deadline.connect(path, standalone=True)
+            stack.callback(conn.close)
+            conn.execute('PRAGMA trusted_schema=OFF')
+            return conn
+
+        def pragma(conn, name):
+            return conn.execute('PRAGMA ' + name).fetchone()[0]
+
+        old, new = connect(previous), connect(candidate)
+        size, count, free = [pragma(new, name) for name in ('page_size', 'page_count', 'freelist_count')]
+        changed = 'incomparable'
+        if pragma(old, 'page_size') == size:
+            changed = 0
+            with previous.open('rb') as left, candidate.open('rb') as right:
+                for _ in range(max(pragma(old, 'page_count'), count)):
+                    deadline.check()
+                    changed += left.read(size) != right.read(size)
+        log(f'PAGES: page_size={size} page_count={pragma(old, "page_count")}->{count} '
+            f'changed_pages={changed} freelist_pages={pragma(old, "freelist_count")}->{free} '
+            f'free_space={free / count:.2%}')
+        query = 'SELECT type, name, sql FROM sqlite_master ORDER BY type, name'
+        schemas = [conn.execute(query).fetchall() for conn in (old, new)]
+        log(f'SCHEMA: changed={schemas[0] != schemas[1]}')
+        first, second = [{name: sql for kind, name, sql in schema if kind == 'table'} for schema in schemas]
+        for table in sorted(first.keys() | second.keys()):
+            deadline.check()
+            label = json.dumps(table, ensure_ascii=False)
+            if table not in first or table not in second:
+                log(f'TABLE {label}: {"added" if table in second else "removed"}')
+            elif first[table] != second[table]:
+                log(f'TABLE {label}: schema_changed')
+            elif re.match(r'CREATE\s+VIRTUAL\b', first[table] or '', re.I):
+                log(f'TABLE {label}: skipped_virtual')
+            else:
+                try:
+                    added, deleted, updated = table_counts(old, new, table, deadline)
+                except (sqlite3.Error, UnicodeError):
+                    deadline.check()
+                    log(f'TABLE {label}: unavailable')
+                    continue
+                if added or deleted or updated:
+                    log(f'TABLE {label}: added={added} deleted={deleted} updated={updated}')
+        deadline.check()
+
 def snapshot_difference(previous, candidate, deadline):
-    if previous.stat().st_size != candidate.stat().st_size:
-        return 'size_changed'
     reason = 'identical'
     with previous.open('rb') as old, candidate.open('rb') as new:
         first, second = old.read(100), new.read(100)
+        if previous.stat().st_size != candidate.stat().st_size:
+            reason = header_reason(first, second)
+            return 'size_changed' if reason == 'header_changed' else reason
         if first != second:
             if (len(first) != 100 or len(second) != 100
                     or first[24:28] != first[92:96] or second[24:28] != second[92:96]
                     or first[:24] != second[:24] or first[28:92] != second[28:92]
                     or first[96:] != second[96:]):
-                return 'header_changed'
+                return header_reason(first, second)
             reason = 'sqlite_header_only'
         while True:
             deadline.check()
@@ -421,7 +513,7 @@ def snapshot_decision(target, temp, spec, deadline, analyze):
         sqlite_integrity(target, deadline=deadline, standalone=True, spec=spec)
     return reuse, reason
 
-def backup_db(root, spec, *, analyze=False):
+def backup_db(root, spec, *, analyze=False, details=False):
     source = relative_path(root, spec['source'])
     target = relative_path(root, spec['snapshot'])
     if not source.is_file():
@@ -453,9 +545,15 @@ def backup_db(root, spec, *, analyze=False):
         if any(present(target.with_name(target.name + suffix)) for suffix in SIDECARS):
             raise BackupError(f'Snapshot sidecar appeared during backup: {target}')
         detail = f'{spec["source"]} -> {spec["snapshot"]} reason={reason} bytes={temp.stat().st_size}'
+        if reason == 'freelist_changed':
+            with target.open('rb') as old, temp.open('rb') as new:
+                counts = [int.from_bytes(handle.read(40)[36:40], 'big') for handle in (old, new)]
+            detail += f' freelist_pages={counts[0]}->{counts[1]}'
         if analyze or reuse:
             action = 'reuse' if reuse else 'replace'
             log(f'DIFF: action={action} {detail}' if analyze else f'BACKUP SKIP: {detail}')
+            if analyze and details and reason not in ('missing', 'linked_snapshot'):
+                snapshot_details(target, temp, deadline)
             return reuse
         if target.is_file():
             os.chmod(temp, target.stat().st_mode & 0o777)
@@ -476,13 +574,13 @@ def backup_db(root, spec, *, analyze=False):
         if temp.exists():
             temp.unlink()
 
-def backup_all(root, cfg, *, analyze=False):
+def backup_all(root, cfg, *, analyze=False, details=False):
     failures = []
     reused = 0
     databases = cfg.get('databases', [])
     for spec in databases:
         try:
-            if backup_db(root, spec, analyze=analyze):
+            if backup_db(root, spec, analyze=analyze, details=details):
                 reused += 1
         except Exception as e:
             log(f'{"DIFF" if analyze else "BACKUP"} FAILED: {spec.get("source")}: {e}')
@@ -1052,7 +1150,8 @@ def main():
     parser.add_argument('--version', action='version', version=VERSION)
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('backup', help='SQLite snapshot + optional Git commit and push')
-    sub.add_parser('diff', help='Compare fresh SQLite snapshots without replacing files or pushing')
+    p = sub.add_parser('diff', help='Compare fresh SQLite snapshots without replacing files or pushing')
+    p.add_argument('--details', action='store_true', help='Compare pages, schema and table row counts')
     p = sub.add_parser('restore', help='Restore only missing databases, no overwrites')
     p.add_argument('--dry-run', action='store_true')
     sub.add_parser('up', help='Restore missing DBs, then docker compose up -d')
@@ -1076,13 +1175,13 @@ def main():
                 elif args.command == 'diff':
                     for path, config in repositories:
                         log(f'DIFF repo={path}')
-                        backup_all(path, config, analyze=True)
+                        backup_all(path, config, analyze=True, details=args.details)
                 else:
                     for path, config in repositories:
                         log(f'CHECK repo={path}')
                         check_all(path, config, strict=args.strict)
         elif args.command == 'diff':
-            backup_all(root, cfg, analyze=True)
+            backup_all(root, cfg, analyze=True, details=args.details)
         elif args.command == 'backup':
             head = git_preflight(root, cfg)
             backup_all(root, cfg)

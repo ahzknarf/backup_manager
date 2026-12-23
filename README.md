@@ -1,4 +1,4 @@
-# Backup Manager v0.7.0
+# Backup Manager v0.7.1
 
 集中维护的 SQLite 备份、恢复与 Docker Compose 管理工具。每个服务目录只维护一个备份配置 `.backup.yaml`，通过统一 HTTP 入口执行；运行库、快照、Compose 文件和 Git 凭据由服务本身提供。
 
@@ -17,11 +17,18 @@ v0.7.0 默认对每个数据库启用 `sqlite_header`，已有配置可直接使
 ```bash
 python3 backup.py --repo /path/to/service diff
 python3 backup.py --repo /path/to/shared --profile tcsg diff
+python3 backup.py --repo /path/to/shared --profile tcgz diff --details
 ```
 
 `diff` 按当前配置预演数据库备份，使用仓库锁和系统临时目录，不替换快照，不执行 Git 同步或部署。有依赖时逐仓库分析。发现差异仍返回 0，操作失败返回非零。需要预留单份临时快照的空间。
 
-日志中 `action=reuse` 表示可以复用，`action=replace` 表示需要写入。`identical` 为字节相同，`sqlite_header_only` 为仅计数器不同，`header_changed` 表示发现其他文件头变化或计数器不匹配。比较在发现足以决定替换的差异时停止，不会输出记录内容。`DIFF PLAN` 汇总预计数量，`BACKUP SUMMARY` 汇总实际数量。
+日志中 `action=reuse` 表示可以复用，`action=replace` 表示需要写入。`identical` 为字节相同，`sqlite_header_only` 为仅计数器不同。`DIFF PLAN` 汇总预计数量，`BACKUP SUMMARY` 汇总实际数量。
+
+v0.7.1 把文件头变化细分为 `page_size_changed`、`schema_changed`（schema cookie）、`user_version_changed`、`page_count_changed`、`freelist_changed`（空闲页链表头或数量）和其他 `header_changed`。快速比较只报告足以决定替换的一个原因，正文也可能有变化。`freelist_pages` 给出前后空闲页数。去重条件保持不变。
+
+`diff --details` 额外扫描旧快照和新生成的临时快照，沿用数据库超时。`PAGES` 包含页数、变化页数（含文件头和增减的页）及新快照空闲页比例。页大小不同时标记 `incomparable`。`SCHEMA` 比较 `sqlite_master` 中的对象定义。`TABLE` 仅输出表名和新增、删除、更新数量或表状态，不打印记录值。表定义变更、虚拟表或无法读取的表分别标记为 `schema_changed`、`skipped_virtual` 或 `unavailable`。缺少旧快照或旧快照为链接时仅报告替换原因。
+
+逐表比较优先使用声明为非空的主键，否则使用 `rowid`。重排 `rowid` 或变更主键会影响统计。排序和全表扫描可能增加临时磁盘与 CPU 开销，仅在显式指定 `--details` 时执行，统计不参与去重决策。
 
 ## 多台机器共用一个分支
 
