@@ -18,7 +18,7 @@ import tempfile
 import time
 from urllib.parse import quote
 
-VERSION = '0.3.0'
+VERSION = '0.4.0'
 LOCK_FILE = '.backup-manager.lock'
 SIDECARS = ('-wal', '-shm', '-journal')
 
@@ -151,8 +151,11 @@ def load_config(root):
         if not isinstance(d, dict) or d.get('type') != 'sqlite':
             raise BackupError('MVP supports type: sqlite only')
         if d.keys() - {'type', 'source', 'snapshot', 'method', 'restore_mode',
-                       'restore_uid', 'restore_gid', 'timeout_seconds'}:
+                       'restore_uid', 'restore_gid', 'timeout_seconds', 'required_tables'}:
             raise BackupError('Unknown SQLite setting')
+        tables = d.get('required_tables', [])
+        if not isinstance(tables, list) or any(not isinstance(name, str) or not name.strip() for name in tables):
+            raise BackupError('required_tables must be a list of nonempty table names')
         if d.get('method', 'vacuum') not in ('vacuum', 'backup_api'):
             raise BackupError('Supported methods: vacuum, backup_api')
         src = relative_path(root, d.get('source'))
@@ -224,9 +227,10 @@ class Deadline:
     def progress(self):
         return int(time.monotonic() >= self.end)
 
-    def connect(self, path):
+    def connect(self, path, *, standalone=False):
         self.check()
-        connection = sqlite3.connect(f'file:{quote(str(path))}?mode=ro', uri=True,
+        uri = f'file:{quote(str(path))}?mode=ro' + ('&immutable=1' if standalone else '')
+        connection = sqlite3.connect(uri, uri=True,
                                      timeout=min(1, max(0, self.end - time.monotonic())))
         connection.set_progress_handler(self.progress, 1000)
         return connection
@@ -236,13 +240,22 @@ def sqlite_header(db):
         if handle.read(16) != b'SQLite format 3\x00':
             raise BackupError(f'Not a nonempty SQLite database: {db}')
 
-def sqlite_integrity(db, *, deadline=None, standalone=False):
+def sqlite_integrity(db, *, deadline=None, standalone=False, spec=None, strict=False):
     sqlite_header(db)
     if standalone and any(present(db.with_name(db.name + suffix)) for suffix in SIDECARS):
         raise BackupError(f'Snapshot has WAL/SHM/journal sidecars; expected a standalone database: {db}')
-    deadline = deadline or Deadline(30)
-    conn = deadline.connect(db)
+    spec = spec or {}
+    deadline = deadline or Deadline(spec.get('timeout_seconds', 300))
+    conn = deadline.connect(db, standalone=standalone)
     try:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        missing = set(spec.get('required_tables', [])) - tables
+        if missing:
+            raise BackupError(f'Missing required tables in {db}: {", ".join(sorted(missing))}')
+        if not tables:
+            if strict:
+                raise BackupError(f'No tables in {db}')
+            log(f'WARNING: No tables in {db}')
         result = conn.execute('PRAGMA quick_check').fetchall()
         deadline.check()
         if result != [('ok',)]:
@@ -292,7 +305,7 @@ def backup_db(root, spec):
                     dst.close()
         finally:
             conn.close()
-        sqlite_integrity(temp, deadline=deadline, standalone=True)
+        sqlite_integrity(temp, deadline=deadline, standalone=True, spec=spec)
         if target.is_file():
             os.chmod(temp, target.stat().st_mode & 0o777)
         else:
@@ -371,7 +384,7 @@ def restore_all(root, cfg, *, dry_run=False):
             raise BackupError(f'Orphan WAL/SHM file or symlink at target: {target}')
         if not snapshot.is_file():
             raise BackupError(f'Snapshot missing: {snapshot}; will not start with empty DB')
-        sqlite_integrity(snapshot, standalone=True)
+        sqlite_integrity(snapshot, standalone=True, spec=spec)
         missing.append((spec, target, snapshot))
     if not missing:
         log('RESTORE: nothing missing')
@@ -390,7 +403,7 @@ def restore_all(root, cfg, *, dry_run=False):
                 shutil.copyfileobj(src, out, 1024 * 1024)
                 out.flush()
                 os.fsync(out.fileno())
-            sqlite_integrity(tmp, standalone=True)
+            sqlite_integrity(tmp, standalone=True, spec=spec)
             os.chmod(tmp, int(spec.get('restore_mode', '0600'), 8))
             if 'restore_uid' in spec or 'restore_gid' in spec:
                 os.chown(tmp, spec.get('restore_uid', -1), spec.get('restore_gid', -1))
@@ -648,18 +661,23 @@ def git_commit_push(root, cfg, *, expected_head=None):
 def check_all(root, cfg, *, strict=False):
     if strict and not cfg.get('databases'):
         raise BackupError('Strict check requires at least one database')
+    if strict and cfg.get('git', {}).get('enabled', True):
+        snapshots = [Path(spec['snapshot']).as_posix() for spec in cfg['databases']]
+        skipped = set(snapshots) - set(git_stage_paths(root, cfg, snapshots))
+        if skipped:
+            raise BackupError(f'Git would skip snapshots: {", ".join(sorted(skipped))}')
     for spec in cfg.get('databases', []):
         source = relative_path(root, spec['source'])
         snapshot = relative_path(root, spec['snapshot'])
         if snapshot.is_file():
-            sqlite_integrity(snapshot, standalone=True)
+            sqlite_integrity(snapshot, standalone=True, spec=spec, strict=strict)
             log(f'CHECK: snapshot OK {spec["snapshot"]}')
         elif strict or present(snapshot):
             raise BackupError(f'Snapshot missing or not a file: {snapshot}')
         else:
             log(f'CHECK: no snapshot yet {spec["snapshot"]}')
         if source.is_file():
-            sqlite_integrity(source)
+            sqlite_integrity(source, spec=spec, strict=strict)
         elif present(source):
             raise BackupError(f'Source is not a file: {source}')
         elif any(present(source.with_name(source.name + suffix)) for suffix in SIDECARS):

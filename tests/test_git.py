@@ -66,6 +66,12 @@ class GitTestCase(unittest.TestCase):
 
 
 class GitSafetyTests(GitTestCase):
+    def test_strict_check_detects_ignored_snapshot(self):
+        (self.root / '.gitignore').write_text('*.db\n')
+        self.tool()
+        with self.assertRaisesRegex(bm.BackupError, 'Git would skip snapshots'):
+            bm.check_all(self.root, self.config, strict=True)
+
     def test_single_config_derives_exclusions_and_keeps_unrelated_changes(self):
         (self.root / '.env').write_text('SECRET=test-only\n')
         (self.root / 'notes.txt').write_text('uncommitted\n')

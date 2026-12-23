@@ -3,6 +3,9 @@ version: 1
 databases:
   - type: sqlite
     source: data/memos_prod.db
+    required_tables: [memo]
+    restore_uid: 501
+    restore_gid: 20
     snapshot: backups/memos_prod.db
     method: vacuum
     timeout_seconds: 300

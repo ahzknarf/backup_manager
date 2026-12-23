@@ -1,4 +1,4 @@
-# Backup Manager v0.3.0
+# Backup Manager v0.4.0
 
 集中维护的 SQLite 备份、恢复与 Docker Compose 管理工具。每个服务目录只维护一个备份配置 `.backup.yaml`，通过统一 HTTP 入口执行；运行库、快照、Compose 文件和 Git 凭据由服务本身提供。
 
@@ -16,6 +16,7 @@ databases:
     source: data/app.db
     snapshot: backups/app.db
     method: vacuum               # vacuum 或 backup_api
+    required_tables: [items]     # 可选，按实际表名填写，区分大小写
     timeout_seconds: 300         # 每个数据库备份的 SQLite 操作时间预算
     restore_mode: '0600'
     # restore_uid: 1000          # 按容器实际运行身份设置
@@ -61,6 +62,8 @@ git:
 
 完整示例见 `examples/memos/.backup.yaml` 和 `examples/linkding/.backup.yaml`。应用数据库位置、Compose 挂载和容器 UID/GID 需要按实际服务核对。
 
+可将 `examples/run_backup.sh` 复制到 `.backup.yaml` 所在目录，用 `bash /path/to/service/run_backup.sh` 定时执行。脚本先切换目录，下载成功且内容非空后才启动备份。
+
 ## 通过 curl 执行
 
 Debian/Ubuntu 最小安装环境建议先安装系统 PyYAML，启动器会直接使用它，无需创建虚拟环境：
@@ -101,7 +104,11 @@ curl -fsSL https://ahzknarf.github.io/backup_manager/run | bash -s -- --require-
 curl -fsSL --retry 3 https://raw.githubusercontent.com/ahzknarf/backup_manager/master/service.sh | BACKUP_MANAGER_DOWNLOAD_TIMEOUT=60 bash -s -- --require-update backup
 ```
 
-`check` 校验配置和已经存在的数据库；尚未生成快照时只报告状态。`check --strict` 要求至少配置一个数据库，且每个快照均存在、非空并通过 SQLite 校验；如果启用部署，还要求 Compose 文件存在。源库不存在而快照完好的状态可通过严格检查，表示可以尝试恢复；孤立边车文件会使检查失败。
+`check` 校验配置和已有数据库。`check --strict` 要求至少配置一个数据库，所有快照存在，快照和已有源库都包含表并通过 SQLite 校验。启用 Git 时还会检查快照是否被忽略或排除，启用部署时要求 Compose 文件存在。源库缺失但快照完好可通过检查，孤立边车文件会使检查失败。严格检查只判断本地状态，不能证明远端已收到快照。
+
+从 v0.4.0 起，`required_tables` 可防止选错库。备份时先在临时快照中核对表名，缺表就保留该库旧快照并取消 Git 提交。检查和恢复也会核对表名。未配置时普通备份对无表的库仅告警。旧版引擎会拒绝未知字段，请先升级引擎再添加此项。
+
+示例中的 UID/GID 取自实际部署，使用前请核对宿主机上数据库的属主和服务进程身份。恢复只设置数据库文件属主，数据目录也必须允许服务用户写入，以便 SQLite 创建 WAL 等文件。Linkding 示例使用 `tasks.sqlite3`，请核对实际打开的文件。定时运行 `curl | bash` 时应启用 `set -euo pipefail` 并先切换到脚本所在目录，避免下载失败被误报为成功。
 
 `restore` 只恢复缺失的源库，保留已有文件。`up` 先检查部署开关和 Compose 文件，再恢复缺失数据库并执行 `docker compose up -d`。`down` 保留 Docker volumes。禁用部署时，`up/down` 都会在修改数据之前退出。
 

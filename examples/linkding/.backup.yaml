@@ -3,11 +3,17 @@ version: 1
 databases:
   - type: sqlite
     source: data/db.sqlite3
+    required_tables: [bookmarks_bookmark]
+    restore_uid: 33
+    restore_gid: 33
     snapshot: backups/db.sqlite3
     method: vacuum
   - type: sqlite
-    source: data/task.sqlite3
-    snapshot: backups/task.sqlite3
+    source: data/tasks.sqlite3
+    snapshot: backups/tasks.sqlite3
+    required_tables: [task, schedule, kv]
+    restore_uid: 33
+    restore_gid: 33
     method: vacuum
 restore:
   policy: if_missing

@@ -43,6 +43,47 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
+    def test_required_tables_protect_snapshot_and_restore(self):
+        self.tool('backup')
+        previous = self.snapshot.read_bytes()
+        spec = self.config['databases'][0]
+        spec['required_tables'] = ['items', 'missing']
+        self.save()
+        self.assertIn('Missing required tables', self.tool('backup', expected=1))
+        self.assertEqual(self.snapshot.read_bytes(), previous)
+        self.source.unlink()
+        self.assertIn('Missing required tables', self.tool('restore', expected=1))
+        self.assertFalse(self.source.exists())
+        spec['required_tables'] = ['items']
+        self.save()
+        self.tool('restore')
+        self.tool('check', '--strict')
+        for invalid in ('items', [None], [' ']):
+            spec['required_tables'] = invalid
+            self.save()
+            self.assertIn('required_tables', self.tool('check', expected=1))
+
+    def test_empty_database_warns_and_fails_strict_check(self):
+        with sqlite3.connect(self.source) as connection:
+            connection.execute('drop table items')
+        connection.close()
+        self.assertIn('WARNING: No tables', self.tool('backup'))
+        self.assertIn('No tables', self.tool('check', '--strict', expected=1))
+
+    def test_wal_snapshot_validation_does_not_create_sidecars(self):
+        with sqlite3.connect(self.source) as connection:
+            connection.execute('PRAGMA journal_mode=WAL')
+        connection.close()
+        self.config['databases'][0]['method'] = 'backup_api'
+        self.save()
+        self.tool('backup')
+        self.tool('check', '--strict')
+        self.assertFalse(list(self.snapshot.parent.glob('snapshot.db-*')))
+        self.config['databases'][0]['source'] = 'data/restored.db'
+        self.save()
+        self.tool('restore')
+        self.assertFalse(list(self.source.parent.glob('*.restore.tmp-*')))
+
     def test_cross_database_overwrite_rejected_in_both_orders(self):
         other = self.root / 'data/other.db'
         other.write_bytes(self.source.read_bytes())
