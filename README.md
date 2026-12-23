@@ -1,8 +1,53 @@
-# Backup Manager v0.5.0
+# Backup Manager v0.6.0
 
 集中维护的 SQLite 备份、恢复与 Docker Compose 管理工具。每个服务目录只维护一个备份配置 `.backup.yaml`，通过统一 HTTP 入口执行；运行库、快照、Compose 文件和 Git 凭据由服务本身提供。
 
 支持 Linux / macOS、Python 3.10+、Git 2.25+ 和 Docker Compose v2。Python 依赖见 `requirements.txt`。`vacuum` 方法需要 SQLite 3.27+；较旧的 SQLite 可使用 `backup_api`。
+
+## 多台机器共用一个分支
+
+v0.6.0 支持按机器选择 `profiles`，用 `git.include` 指定写入范围。完整示例见 `examples/multi-host/.backup.yaml`。每个目录只能有一个写入方。根目录的 `.backup.yaml`、`.gitmodules` 和 `.gitignore` 由管理员单独维护。
+
+```yaml
+version: 1
+git:
+  scope: include
+  branch: master
+  sync: {strategy: isolated, retries: 3}
+deploy: {enabled: false}
+profiles:
+  tcgz:
+    git:
+      include: [.vps/tcgz/, .backup-snapshots/tcgz/]
+      message: 'backup: tcgz'
+  tcsg:
+    git:
+      include: [.vps/tcsg/, .backup-snapshots/tcsg/]
+      message: 'backup: tcsg'
+```
+
+```bash
+python3 backup.py --repo /srv/services_data --profile tcgz check
+python3 backup.py --repo /srv/services_data --profile tcgz backup
+BACKUP_MANAGER_PROFILE=tcsg bash service.sh --repo /srv/services_data backup
+```
+
+命令行优先于 `BACKUP_MANAGER_PROFILE`。在 systemd 中可设置 `Environment=BACKUP_MANAGER_PROFILE=tcgz`。启用 `profiles` 后必须明确指定有效名称，不自动猜测主机名。每个 profile 单独声明 `databases`、`dependencies` 和 `git.include`，可覆盖公共 `git`、`git.sync`、`restore`、`deploy` 设置。子模块按自己的配置独立备份。
+
+`include` 接受相对于仓库根目录的文件或目录，按路径分量匹配，递归包含新增、修改、重命名和删除。快照必须在白名单内，忽略快照会导致备份失败。声明的依赖自动加入白名单。跨 profile 的路径不得重叠。工具跳过多硬链接文件及指向范围外的软链接。白名单内的 `.env`、证书、密钥仍可能被提交，应在上线前核对权限和忽略规则。**目录缺失可能被识别为删除**，请确保挂载已就绪，避免在稀疏检出中运行。
+
+| `git.sync.strategy` | 行为 |
+|---|---|
+| `strict`（默认） | 远端领先或分叉时停止，保留旧版行为。 |
+| `ff-only` | 允许快进本地分支，会更新工作区。已跟踪文件有改动、受保护路径有更新或历史分叉时停止。避免用于在线挂载目录。 |
+| `isolated` | 要求 `scope: include`。基于远端提交和临时索引生成备份，正常推送，不执行 pull、checkout 或强推。适合多个独立目录共用一个分支。 |
+
+### 隔离模式的运行与恢复
+
+1. 首次运行以本地 `HEAD` 为基准。本地提交必须已发布，远端与本地索引都不能跟踪运行库。先协调各机器，在受控环境发布配置与索引迁移。不要直接把移除数据库的提交拉取到在线服务目录。
+2. 后续以 `refs/backup-manager/<profile>/<remote>/<branch>/verified` 为基准。远端改动涉及本机范围或历史被重写时停止。其他目录的并发提交可重新获取并重试，`retries` 默认为 3，范围为 0 到 10。推送后检查提交祖先关系及本机范围。`pending` 用于恢复推送已成功、校验未完成的中断。
+3. 本地分支和原暂存区保持不动。工作区仍会写入配置的快照和任务锁，`git status` 可能长期显示本机修改和分支落后。隔离模式按当前文件内容生成提交，使用 `git commit-tree`，不运行普通 `git commit` 钩子。不要用 `git reset --hard` 清理这些差异。可用 `git show --stat refs/backup-manager/tcgz/origin/master/verified` 查看已验证版本。
+4. 出现范围冲突时，在独立克隆中比较远端和本机数据，核实并保留需要的版本后再建立新的同步基准。不要直接删除状态引用绕过检查。恢复时从已验证的远端提交建立新检出，按需初始化子模块，并指定 profile 执行 `restore --dry-run`。隔离模式不会自动把其他主机的更新同步到本机。
 
 ## 多仓库依赖备份
 
@@ -61,7 +106,7 @@ restore:
 
 git:
   enabled: true
-  scope: paths                   # paths（默认）或 all
+  scope: paths                   # paths（默认）、all 或 include
   remote: origin
   branch: master                 # 必须与服务仓库当前分支一致
   message: 'backup: snapshot'
@@ -84,11 +129,11 @@ git:
 
 `all` 模式包括新增、修改、删除、重命名和已有暂存内容，按工作区的当前内容提交，不受 `git.paths` 列表限制。仍按忽略规则过滤；被忽略的暂存内容不会提交，也不会被清除。请通过 `.gitignore` 排除不需要提交的 `.env`、密钥和其他本地文件。省略 `scope` 或设为 `paths` 即恢复原来的范围。
 
-工具根据 `source` 自动维护 Git 本地的 `.git/info/exclude` 生成块，忽略源库、WAL/SHM/journal、任务锁和自身临时文件，保留用户原有规则。无需另外维护备份专用 `.gitignore`。如果运行数据已经被 Git 跟踪，工具会停止并要求手动处理，不会自动删除已有跟踪记录。
+非隔离模式根据 `source` 自动维护 Git 本地的 `.git/info/exclude` 生成块，忽略源库、WAL/SHM/journal、任务锁和自身临时文件，保留用户原有规则。隔离模式在暂存前过滤运行文件，不写入本地排除规则。如果运行数据已经被 Git 跟踪，工具会停止并要求手动处理，不会自动删除已有跟踪记录。
 
 所有候选路径都先按 Git 当前忽略规则过滤，包括 `.gitignore`、本地 exclude、全局忽略规则及 `!` 例外规则。匹配忽略规则的文件和目录会输出 `GIT: SKIP ignored path`，不会强制暂存或因此中断任务；其余精确文件路径通过 NUL 路径列表交给 `git add -A` 暂存，不使用 `-f`。
 
-两个模式都会排除配置中的运行数据库、WAL/SHM/journal、任务锁和工具临时文件，即使其他忽略规则把它们重新放行也不会提交；源数据库的软链接和硬链接别名也会排除。`all` 模式通过 Git 枚举候选文件，再传入以 NUL 分隔的路径列表，支持特殊文件名和大量文件，不递归强制加入目录。
+所有模式都会排除配置中的运行数据库、WAL/SHM/journal、任务锁和工具临时文件，即使其他忽略规则把它们重新放行也不会提交。源数据库的软链接和硬链接别名也会排除。`all` 模式通过 Git 枚举候选文件，再传入以 NUL 分隔的路径列表，支持特殊文件名和大量文件，不递归强制加入目录。
 
 忽略规则也会阻止工具更新已经跟踪的候选文件，但不会自动从 Git 删除其历史或跟踪记录。被忽略的快照仍可在本地生成，**不会提交到 Git**；请让需要远端备份的快照路径通过你的忽略规则。如果全部候选路径都被忽略，本次不创建提交，但仍会尝试推送已有的待推送提交。
 
@@ -219,8 +264,8 @@ BACKUP_MANAGER_LOCAL="$PWD/backup.py" PATH="$PWD/.venv/bin:$PATH" bash service.s
 - 目前覆盖 SQLite、Git 和 Compose；PostgreSQL、MySQL、附件目录、匿名 volume、加密密钥、PVE 调度尚未实现，需要单独备份。
 - SQLite 热备份包含已经提交的 WAL 数据；快照必须是独立数据库，存在 WAL/SHM/journal 边车文件时拒绝替换或恢复。
 - `timeout_seconds` 限制单库备份的 SQLite 工作和锁等待；文件系统 I/O、fsync 或内核阻塞不属于可精确中断的时间预算。
-- Git 在创建快照前检查分支、运行库跟踪状态和远端历史，拒绝自动合并远端领先或分叉，也拒绝未解决的 Git 冲突。默认 `paths` 模式还拒绝既有暂存内容；`all` 模式明确允许纳入符合规则的既有暂存内容。
-- 自动提交使用独立暂存索引，并占用 Git 标准 index lock。暂存或提交失败保留原索引；`all` 模式成功后仅同步已处理路径，保留被排除文件的原暂存内容。提交成功而推送失败时，下次任务会重推已有提交。进程被强制终止后若残留 Git index lock，需要先确认无 Git 进程，再人工处理。
+- Git 在创建快照前检查分支、运行库跟踪状态和远端历史，默认拒绝自动合并远端领先或分叉，也拒绝未解决的 Git 冲突。默认 `paths` 模式还拒绝既有暂存内容。
+- 非隔离模式使用独立暂存索引，并占用 Git 标准 index lock。暂存或提交失败保留原索引。`all` 和 `include` 成功后仅同步已处理路径，保留被排除文件的原暂存内容。提交成功而推送失败时，下次任务会重推已有提交。进程被强制终止后若残留 Git index lock，需要先确认无 Git 进程，再人工处理。
 - 恢复使用原子、不覆盖目标的链接操作；容器运行、暂停、重启、状态未知或查询失败时拒绝恢复。`deploy.enabled: false` 的手动恢复由调用者确保数据库没有被其他进程使用。
 - 多个数据库分别快照，未实现跨库全局一致性；部分备份失败时不提交 Git，但已经成功生成的快照会保留。多个数据库恢复也不是整体事务，需做真实的恢复演练。
 - SQLite `quick_check` 验证结构完整性，不验证应用业务内容。Git 备份保留历史数据，仓库应私有并配置恰当的访问权限、容量管理和无交互认证。

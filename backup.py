@@ -18,7 +18,7 @@ import tempfile
 import time
 from urllib.parse import quote
 
-VERSION = '0.5.0'
+VERSION = '0.6.0'
 LOCK_FILE = '.backup-manager.lock'
 SIDECARS = ('-wal', '-shm', '-journal')
 
@@ -105,7 +105,92 @@ def git_paths(root, cfg):
             paths.append(normalized)
     return paths
 
-def load_config(root):
+def profile_config(data, profile):
+    if 'profiles' not in data:
+        if profile is not None:
+            raise BackupError('This repository has no profiles')
+        return data
+    profiles = data.pop('profiles')
+    if not isinstance(profiles, dict) or not profiles or any(
+            not isinstance(name, str) or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_-]*', name)
+            for name in profiles):
+        raise BackupError('Invalid profiles mapping')
+    if profile not in profiles:
+        raise BackupError('Select a valid --profile or BACKUP_MANAGER_PROFILE')
+    if 'dependencies' in data or 'databases' in data:
+        raise BackupError('Declare databases and dependencies per profile')
+    owners = {}
+    for host, config in profiles.items():
+        if not isinstance(config, dict) or not isinstance(config.get('git'), dict):
+            raise BackupError(f'Expected git.include for profile {host}')
+        for names in (config['git'].get('include'), config.get('dependencies', [])):
+            if not isinstance(names, list):
+                raise BackupError(f'Expected list of paths for profile {host}')
+            for name in names:
+                if not isinstance(name, str):
+                    raise BackupError(f'Invalid path for profile {host}')
+                path = Path(name)
+                if any(owner != host and (path.is_relative_to(other) or other.is_relative_to(path))
+                       for other, owner in owners.items()):
+                    raise BackupError(f'Overlapping profile ownership: {name}')
+                owners[path] = host
+    selected = profiles[profile]
+    if not isinstance(selected, dict) or selected.keys() - {'git', 'databases', 'dependencies', 'deploy', 'restore'}:
+        raise BackupError(f'Invalid profile: {profile}')
+    for key, value in selected.items():
+        if key in ('git', 'deploy', 'restore'):
+            defaults = data.get(key, {})
+            if not isinstance(defaults, dict) or not isinstance(value, dict):
+                raise BackupError(f'{key} must be a mapping')
+            if key == 'git' and isinstance(defaults.get('sync'), dict) and isinstance(value.get('sync'), dict):
+                value = {**value, 'sync': {**defaults['sync'], **value['sync']}}
+            value = {**defaults, **value}
+        data[key] = value
+    return data
+
+def include_paths(cfg):
+    return cfg['git']['include'] + cfg.get('dependencies', [])
+
+def owns(cfg, path):
+    return any(path == name or path.startswith(name + '/') for name in include_paths(cfg))
+
+def validate_sync(root, cfg, profile):
+    settings = cfg['git']
+    sync = section(settings, 'sync', {'strategy', 'retries'})
+    strategy = sync.get('strategy', 'strict')
+    if strategy not in ('strict', 'ff-only', 'isolated'):
+        raise BackupError('Invalid git.sync.strategy')
+    retries = sync.get('retries', 3)
+    if type(retries) is not int or not 0 <= retries <= 10:
+        raise BackupError('git.sync.retries must be between 0 and 10')
+    scope = settings.get('scope', 'paths')
+    if scope not in ('paths', 'all', 'include'):
+        raise BackupError('git.scope must be paths, all or include')
+    if scope != 'include':
+        if 'include' in settings or strategy == 'isolated' or profile:
+            raise BackupError('Profiles and isolated sync require git.scope: include')
+        return
+    names = settings.get('include')
+    if not isinstance(names, list) or not names or 'paths' in settings or not settings.get('enabled', True):
+        raise BackupError('Expected a nonempty git.include list without git.paths')
+    normalized = []
+    for name in names:
+        path = relative_path(root, name)
+        literal = path.relative_to(root).as_posix()
+        if (name not in (literal, literal + '/') or path.resolve() != path
+                or any(char in name for char in ':*?[]')
+                or literal in (LOCK_FILE, '.backup.yaml', '.gitmodules', '.gitignore')):
+            raise BackupError(f'Invalid git.include path: {name}')
+        normalized.append(literal)
+    settings['include'] = list(dict.fromkeys(normalized))
+    for spec in cfg.get('databases', []):
+        snapshot = Path(spec['snapshot']).as_posix()
+        if (not owns(cfg, snapshot)
+                or any((root / spec[key]).resolve() != root / spec[key] for key in ('source', 'snapshot'))
+                or any(Path(snapshot).is_relative_to(dep) for dep in cfg.get('dependencies', []))):
+            raise BackupError(f'Snapshot must be inside git.include without symlink aliases: {snapshot}')
+
+def load_config(root, profile=None):
     cfg_file = root / '.backup.yaml'
     if not cfg_file.is_file():
         raise BackupError(f'Missing {cfg_file}')
@@ -133,6 +218,7 @@ def load_config(root):
         raise BackupError(f'Invalid YAML: {e}') from e
     if not isinstance(data, dict) or type(data.get('version')) is not int or data.get('version') != 1:
         raise BackupError('Expected .backup.yaml with version: 1')
+    data = profile_config(data, profile)
     databases = data.get('databases', [])
     if not isinstance(databases, list):
         raise BackupError('databases must be a list')
@@ -140,7 +226,7 @@ def load_config(root):
     if unknown:
         raise BackupError(f'Unknown configuration setting(s): {", ".join(map(str, unknown))}')
     restore = section(data, 'restore', {'policy'})
-    settings = section(data, 'git', {'enabled', 'branch', 'remote', 'message', 'paths', 'scope'})
+    settings = section(data, 'git', {'enabled', 'branch', 'remote', 'message', 'paths', 'scope', 'include', 'sync'})
     dependencies = data.get('dependencies', [])
     if not isinstance(dependencies, list):
         raise BackupError('dependencies must be a list of Git submodule paths')
@@ -150,8 +236,6 @@ def load_config(root):
         if child.resolve() != child or child.relative_to(root).as_posix() != name or name in seen:
             raise BackupError(f'Invalid or duplicate dependency: {name}')
         seen.add(name)
-    if settings.get('scope', 'paths') not in ('paths', 'all'):
-        raise BackupError('git.scope must be paths or all')
     deploy = section(data, 'deploy', {'enabled', 'compose_file'})
     compose_file = relative_path(root, deploy.get('compose_file', 'docker-compose.yaml'))
     targets = [(root / name).resolve() for name in ('.backup.yaml', LOCK_FILE)]
@@ -204,6 +288,9 @@ def load_config(root):
             raise BackupError('git.paths must be a list')
         if settings.get('scope', 'paths') == 'paths':
             git_paths(root, data)
+    validate_sync(root, data, profile)
+    if profile:
+        data['_profile'] = profile
     return data
 
 @contextmanager
@@ -553,6 +640,137 @@ def ensure_git_excludes(root, cfg):
     finally:
         Path(name).unlink(missing_ok=True)
 
+def sync_strategy(cfg):
+    return cfg['git'].get('sync', {}).get('strategy', 'strict')
+
+def changed_names(root, *args, env=None):
+    return git_run(root, 'diff', '--name-only', '--no-renames', '-z', *args,
+                   env=env or {}).stdout.split('\0')[:-1]
+
+def owned_changes(root, cfg, before, after):
+    return [name for name in changed_names(root, before, after)
+            if owns(cfg, name) or any(path.startswith(name + '/') for path in include_paths(cfg))]
+
+def stage_links(root, env, links, paths):
+    for name, revision in links.items():
+        if name not in paths:
+            raise BackupError(f'Excluded dependency: {name}')
+        git_run(root, 'update-index', '--cacheinfo', f'160000,{revision},{name}', env=env)
+
+def stage_include(root, cfg, env, base, links):
+    entries = git_run(root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard',
+                      '--', *include_paths(cfg), env=env).stdout.split('\0')[:-1]
+    candidates = []
+    for name in dict.fromkeys(entries):
+        path = root / name
+        if not owns(cfg, name) or path.parent.resolve() != path.parent:
+            raise BackupError(f'Invalid include candidate: {name}')
+        if path.is_symlink():
+            target = path.resolve()
+            if not target.is_relative_to(root) or not owns(cfg, target.relative_to(root).as_posix()):
+                continue
+        elif path.is_dir() and name not in links:
+            raise BackupError(f'Unexpected directory or submodule: {name}')
+        elif path.is_file() and path.stat().st_nlink > 1:
+            log(f'GIT: SKIP hard link: {name}')
+            continue
+        candidates.append(name)
+    paths = git_stage_paths(root, cfg, candidates)
+    if paths:
+        git_run(root, 'add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul',
+                input_text=''.join(path + '\0' for path in paths), env=env)
+    stage_links(root, env, links, paths)
+    if set(changed_names(root, '--cached', base, env=env)) - set(paths):
+        raise BackupError('Staging escaped the selected paths')
+    for spec in cfg.get('databases', []):
+        name = Path(spec['snapshot']).as_posix()
+        if name not in paths:
+            raise BackupError(f'Snapshot excluded from backup: {name}')
+    return paths
+
+def sync_refs(cfg):
+    settings = cfg['git']
+    name = cfg.get('_profile', 'default')
+    prefix = f"refs/backup-manager/{name}/{settings.get('remote', 'origin')}/{settings.get('branch', 'master')}"
+    return prefix + '/verified', prefix + '/pending'
+
+def ancestor(root, older, newer):
+    result = git_run(root, 'merge-base', '--is-ancestor', older, newer, check=False)
+    if result.returncode not in (0, 1):
+        raise BackupError('Cannot establish Git ancestry')
+    return result.returncode == 0
+
+def fetch_tip(root, cfg):
+    settings = cfg['git']
+    if sync_strategy(cfg) == 'isolated':
+        target = sync_refs(cfg)[0].rsplit('/', 1)[0] + '/fetched'
+        git_run(root, 'fetch', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head',
+                settings.get('remote', 'origin'), f"+refs/heads/{settings.get('branch', 'master')}:{target}",
+                timeout=120)
+        return git_output(root, 'rev-parse', target)
+    git_run(root, 'fetch', '--no-tags', '--no-recurse-submodules', settings.get('remote', 'origin'),
+            'refs/heads/' + settings.get('branch', 'master'), timeout=120)
+    return git_output(root, 'rev-parse', 'FETCH_HEAD')
+
+def isolated_base(root, cfg, tip):
+    verified, pending = sync_refs(cfg)
+    previous = git_output(root, 'rev-parse', '--verify', '--quiet', verified, check=False)
+    proposed = git_output(root, 'rev-parse', '--verify', '--quiet', pending, check=False)
+    head = git_output(root, 'rev-parse', 'HEAD')
+    if not ancestor(root, head, tip) or (previous and not ancestor(root, previous, tip)):
+        raise BackupError('Local history is unpublished or remote history was rewritten')
+    base = proposed if proposed and ancestor(root, proposed, tip) else previous or head
+    conflict = owned_changes(root, cfg, base, tip)
+    if conflict:
+        raise BackupError(f'Remote changed owned paths; reconcile manually: {conflict[:5]}')
+    runtime = [path.relative_to(root).as_posix() for path in database_paths(root, cfg)]
+    if runtime and git_output(root, 'ls-tree', '-z', tip, '--', *runtime):
+        raise BackupError('Remote tracks runtime databases; migrate the index first')
+    if proposed and base == proposed:
+        git_run(root, 'update-ref', verified, tip)
+        git_run(root, 'update-ref', '-d', pending)
+    return tip
+
+def isolated_push(root, cfg, links):
+    settings = cfg['git']
+    remote = settings.get('remote', 'origin')
+    ref = 'refs/heads/' + settings.get('branch', 'master')
+    verified, pending = sync_refs(cfg)
+    retries = settings['sync'].get('retries', 3)
+    tip = cfg['_tip']
+    for attempt in range(retries + 1):
+        with tempfile.TemporaryDirectory(dir=git_internal_path(root, '.')) as directory:
+            env = {'GIT_INDEX_FILE': str(Path(directory) / 'index')}
+            git_run(root, 'read-tree', tip, env=env)
+            stage_include(root, cfg, env, tip, links)
+            tree = git_output(root, 'write-tree', env=env)
+        revision = tip
+        if tree != git_output(root, 'rev-parse', tip + '^{tree}'):
+            revision = git_output(root, 'commit-tree', tree, '-p', tip, '-m',
+                                  settings.get('message', 'backup: snapshot'))
+            git_run(root, 'update-ref', pending, revision)
+            pushed = git_run(root, 'push', '--no-recurse-submodules', remote, f'{revision}:{ref}',
+                             timeout=180, check=False)
+            if pushed.returncode:
+                current = fetch_tip(root, cfg)
+                if current == tip:
+                    raise BackupError(f'Push failed: {pushed.stderr.strip()}')
+                if not ancestor(root, revision, current):
+                    if not ancestor(root, tip, current):
+                        raise BackupError('Remote history changed during push')
+                    tip = isolated_base(root, cfg, current)
+                    if attempt < retries:
+                        log(f'GIT: concurrent push, retry {attempt + 1}/{retries}')
+                    continue
+        current = fetch_tip(root, cfg)
+        if not ancestor(root, revision, current) or owned_changes(root, cfg, revision, current):
+            raise BackupError('Remote verification failed for isolated backup')
+        git_run(root, 'update-ref', verified, current)
+        git_run(root, 'update-ref', '-d', pending)
+        log(f'VERIFIED: {root} {revision} (remote {current})')
+        return revision
+    raise BackupError('Concurrent push retry limit reached')
+
 def git_preflight(root, cfg):
     settings = cfg.get('git', {})
     if not settings.get('enabled', True):
@@ -571,7 +789,7 @@ def git_preflight(root, cfg):
             raise BackupError('Git operation in progress; finish it before backing up')
     if git_run(root, 'ls-files', '--unmerged', '-z').stdout:
         raise BackupError('Unmerged Git entries; resolve conflicts before backing up')
-    if (settings.get('scope', 'paths') != 'all'
+    if (settings.get('scope', 'paths') == 'paths'
             and git_run(root, 'diff', '--cached', '--quiet', check=False).returncode != 0):
         raise BackupError('Existing staged changes; refusing automatic Git commit')
     git_output(root, 'var', 'GIT_AUTHOR_IDENT')
@@ -583,12 +801,27 @@ def git_preflight(root, cfg):
                           + tracked.replace('\x00', ', '))
     if settings.get('scope', 'paths') == 'paths':
         git_paths(root, cfg)
-    ensure_git_excludes(root, cfg)
-    git_run(root, 'fetch', '--no-tags', settings.get('remote', 'origin'),
-            f'refs/heads/{branch}', timeout=120)
-    remote_sha = git_output(root, 'rev-parse', 'FETCH_HEAD')
+    if settings.get('scope') == 'include':
+        snapshots = [Path(spec['snapshot']).as_posix() for spec in cfg.get('databases', [])]
+        if git_ignored_paths(root, snapshots):
+            raise BackupError('Snapshot excluded from backup by Git ignore rules')
+    if sync_strategy(cfg) != 'isolated':
+        ensure_git_excludes(root, cfg)
+    remote_sha = fetch_tip(root, cfg)
     local_sha = git_output(root, 'rev-parse', 'HEAD')
+    if sync_strategy(cfg) == 'isolated':
+        cfg['_tip'] = isolated_base(root, cfg, remote_sha)
+        return local_sha
     base = git_output(root, 'merge-base', local_sha, remote_sha)
+    if sync_strategy(cfg) == 'ff-only' and base == local_sha and remote_sha != local_sha:
+        protected = set(runtime + ['.backup.yaml', '.gitmodules', '.gitignore'] + cfg.get('dependencies', []))
+        protected.update(Path(spec['snapshot']).as_posix() for spec in cfg.get('databases', []))
+        incoming = changed_names(root, local_sha, remote_sha)
+        if (protected.intersection(incoming) or git_run(root, 'status', '--porcelain', '-z',
+                                                       '--untracked-files=no').stdout):
+            raise BackupError('Fast-forward requires clean tracked files and unchanged config/runtime paths')
+        git_run(root, '-c', 'submodule.recurse=false', 'merge', '--ff-only', '--no-overwrite-ignore', remote_sha)
+        return remote_sha
     if base != remote_sha:
         raise BackupError('Remote is ahead/diverged. Manual fast-forward or merge required; will not pull automatically')
     return local_sha
@@ -642,20 +875,24 @@ def git_commit_push(root, cfg, *, expected_head=None, links=None):
     if (git_output(root, 'rev-parse', 'HEAD') != expected_head
             or git_output(root, 'symbolic-ref', '--short', 'HEAD') != settings.get('branch', 'master')):
         raise BackupError('Git HEAD changed during backup; refusing automatic commit')
-    all_changes = settings.get('scope', 'paths') == 'all'
-    log(f'GIT: scope={"all" if all_changes else "paths"}')
+    scope = settings.get('scope', 'paths')
+    log(f'GIT: scope={scope}')
+    if sync_strategy(cfg) == 'isolated':
+        return isolated_push(root, cfg, links or {})
+    all_changes = scope != 'paths'
     with backup_index(root, allow_staged=all_changes) as env:
-        candidates = git_all_paths(root, cfg) if all_changes else git_paths(root, cfg)
-        candidates.extend(name for name in links or {} if name not in candidates)
-        paths = git_stage_paths(root, cfg, candidates)
+        if scope == 'include':
+            paths = stage_include(root, cfg, env, expected_head, links or {})
+        else:
+            candidates = git_all_paths(root, cfg) if all_changes else git_paths(root, cfg)
+            candidates.extend(name for name in links or {} if name not in candidates)
+            paths = git_stage_paths(root, cfg, candidates)
         # An empty path list must never turn into a repository-wide git add -A.
-        if paths:
+        if paths and scope != 'include':
             git_run(root, 'add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul',
                     input_text=''.join(path + '\x00' for path in paths), env=env)
-        for name, revision in (links or {}).items():
-            entry = git_output(root, 'ls-files', '--stage', '-z', '--', name, env=env)
-            if entry != f'160000 {revision} 0\t{name}\x00':
-                raise BackupError(f'Staged submodule does not match verified backup: {name}')
+        if scope != 'include':
+            stage_links(root, env, links or {}, paths)
         status = git_run(root, 'diff', '--cached', '--quiet', check=False, env=env)
         if status.returncode == 1:
             git_run(root, 'commit', '-m', settings.get('message', 'backup: snapshot'), env=env)
@@ -702,6 +939,9 @@ def backup_tree(repositories):
         links = {name: verified[path / name] for name in config.get('dependencies', [])}
         backup_all(path, config)
         revision = git_commit_push(path, config, expected_head=heads[path], links=links)
+        if sync_strategy(config) == 'isolated':
+            verified[path] = revision
+            continue
         remote = config['git'].get('remote', 'origin')
         ref = 'refs/heads/' + config['git'].get('branch', 'master')
         result = git_output(path, 'ls-remote', '--exit-code', remote, ref, timeout=120)
@@ -742,6 +982,7 @@ def check_all(root, cfg, *, strict=False):
 def main():
     parser = argparse.ArgumentParser(description='Per-repository SQLite backup and restore tool')
     parser.add_argument('--repo', default='.', help='Git/service repository root')
+    parser.add_argument('--profile', default=os.environ.get('BACKUP_MANAGER_PROFILE'))
     parser.add_argument('--lock-timeout', type=float, default=0, help='Seconds to wait for another task (default: fail immediately)')
     parser.add_argument('--version', action='version', version=VERSION)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -759,7 +1000,7 @@ def main():
     if not math.isfinite(args.lock_timeout) or args.lock_timeout < 0:
         raise BackupError('--lock-timeout must be a nonnegative finite number')
     with repository_lock(root, timeout=args.lock_timeout):
-        cfg = load_config(root)
+        cfg = load_config(root, args.profile)
         log(f'{args.command.upper()} repo={root}')
         if cfg.get('dependencies') and args.command in ('backup', 'check'):
             with ExitStack() as stack:

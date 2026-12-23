@@ -1,0 +1,35 @@
+version: 1
+git:
+  scope: include
+  remote: origin
+  branch: master
+  sync:
+    strategy: isolated
+    retries: 3
+deploy:
+  enabled: false
+profiles:
+  tcgz:
+    git:
+      message: 'backup: tcgz'
+      include:
+        - .vps/tcgz/
+        - .backup-snapshots/tcgz/
+    databases:
+      - type: sqlite
+        source: .vps/tcgz/npm/.NginxProxyManager/data/database.sqlite
+        snapshot: .backup-snapshots/tcgz/npm.sqlite
+        method: backup_api
+        required_tables: [user, proxy_host]
+  tcsg:
+    git:
+      message: 'backup: tcsg'
+      include:
+        - .vps/tcsg/
+        - .backup-snapshots/tcsg/
+    databases:
+      - type: sqlite
+        source: .vps/tcsg/npm/.NginxProxyManager/data/database.sqlite
+        snapshot: .backup-snapshots/tcsg/npm.sqlite
+        method: backup_api
+        required_tables: [user, proxy_host]

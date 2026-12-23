@@ -42,6 +42,21 @@ class DependencyTests(GitTestCase):
                                           cwd=self.base / (child.name + '.git')), revision)
         self.assertNotIn('created commit', self.tool())
 
+    def test_isolated_child_revision_is_used_without_moving_its_head(self):
+        child = self.add_child(self.root, 'blog')
+        for repo, include in [(self.root, ['data']), (child, ['new.txt'])]:
+            path = repo / '.backup.yaml'
+            config = json.loads(path.read_text())
+            config['git'] = {'scope': 'include', 'include': include, 'sync': {'strategy': 'isolated'}}
+            path.write_text(json.dumps(config))
+        previous = self.command('git', 'rev-parse', 'HEAD', cwd=child)
+        (child / 'new.txt').write_text('new')
+        self.assertEqual(self.tool().count('VERIFIED:'), 2)
+        current = self.command('git', 'rev-parse', 'master', cwd=self.base / 'blog.git')
+        self.assertNotEqual(previous, current)
+        self.assertEqual(previous, self.command('git', 'rev-parse', 'HEAD', cwd=child))
+        self.assertEqual(current, self.command('git', 'rev-parse', 'master:blog', cwd=self.remote))
+
     def test_failed_child_push_blocks_parent_and_can_retry(self):
         child = self.add_child(self.root, 'blog')
         (child / 'new.txt').write_text('new')
