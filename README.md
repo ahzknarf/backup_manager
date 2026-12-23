@@ -1,8 +1,42 @@
-# Backup Manager v0.4.0
+# Backup Manager v0.5.0
 
 集中维护的 SQLite 备份、恢复与 Docker Compose 管理工具。每个服务目录只维护一个备份配置 `.backup.yaml`，通过统一 HTTP 入口执行；运行库、快照、Compose 文件和 Git 凭据由服务本身提供。
 
 支持 Linux / macOS、Python 3.10+、Git 2.25+ 和 Docker Compose v2。Python 依赖见 `requirements.txt`。`vacuum` 方法需要 SQLite 3.27+；较旧的 SQLite 可使用 `backup_api`。
+
+## 多仓库依赖备份
+
+从 v0.5.0 起，每个仓库可以通过 `dependencies` 按顺序列出直接依赖的 Git 子模块。路径相对于当前仓库根目录，必须是已提交、已初始化的子模块。每层都需要自己的 `.backup.yaml`，并在配置的分支上工作。独立仓库可分别设置定时任务。
+
+例如在 `ignis_data/.backup.yaml` 中配置以下内容。
+
+```yaml
+version: 1
+dependencies: [vaults/blog-md]
+git: {scope: all, branch: master, message: 'backup: Ignis'}
+deploy: {enabled: true, compose_file: docker-compose.yaml}
+```
+
+在 `vaults/blog-md/.backup.yaml` 中声明下一层。
+
+```yaml
+version: 1
+dependencies: [.obsidian]
+git: {scope: all, branch: zh, message: 'backup: vault [skip ci]'}
+deploy: {enabled: false}
+```
+
+在 `vaults/blog-md/.obsidian/.backup.yaml` 中配置叶子仓库。
+
+```yaml
+version: 1
+git: {scope: all, branch: master, message: 'backup: Obsidian'}
+deploy: {enabled: false}
+```
+
+从根目录执行 `backup` 即可。工具锁定整棵依赖树，预检所有仓库，再依次推送 `.obsidian`、`blog-md`、`ignis_data`。推送后核对远端分支，提交父仓库前检查子模块指针。`scope: paths` 也会自动包含已声明的子模块。请核对各仓库的忽略规则，避免将凭据、缓存或私有笔记提交到不合适的远端。
+
+任何一步失败都会停止，已成功推送的提交保留，修复后可重新执行。远端领先或分叉时需要手动同步。`check` 递归校验配置和数据库，纯 Git 仓库不使用 `check --strict`。`restore`、`up` 和 `down` 仅作用于当前仓库。恢复时先执行 `git submodule update --init --recursive` 检出备份版本，恢复自动备份前确认每层分支与配置一致。普通子模块检出通常处于 detached HEAD。
 
 ## 单个服务的配置
 

@@ -2,7 +2,7 @@
 """Per-repository SQLite backup, restore and Docker Compose management."""
 from __future__ import annotations
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import datetime as dt
 import fcntl
 import json
@@ -18,7 +18,7 @@ import tempfile
 import time
 from urllib.parse import quote
 
-VERSION = '0.4.0'
+VERSION = '0.5.0'
 LOCK_FILE = '.backup-manager.lock'
 SIDECARS = ('-wal', '-shm', '-journal')
 
@@ -136,11 +136,20 @@ def load_config(root):
     databases = data.get('databases', [])
     if not isinstance(databases, list):
         raise BackupError('databases must be a list')
-    unknown = data.keys() - {'version', 'databases', 'restore', 'git', 'deploy'}
+    unknown = data.keys() - {'version', 'databases', 'restore', 'git', 'deploy', 'dependencies'}
     if unknown:
         raise BackupError(f'Unknown configuration setting(s): {", ".join(map(str, unknown))}')
     restore = section(data, 'restore', {'policy'})
     settings = section(data, 'git', {'enabled', 'branch', 'remote', 'message', 'paths', 'scope'})
+    dependencies = data.get('dependencies', [])
+    if not isinstance(dependencies, list):
+        raise BackupError('dependencies must be a list of Git submodule paths')
+    seen = set()
+    for name in dependencies:
+        child = relative_path(root, name)
+        if child.resolve() != child or child.relative_to(root).as_posix() != name or name in seen:
+            raise BackupError(f'Invalid or duplicate dependency: {name}')
+        seen.add(name)
     if settings.get('scope', 'paths') not in ('paths', 'all'):
         raise BackupError('git.scope must be paths or all')
     deploy = section(data, 'deploy', {'enabled', 'compose_file'})
@@ -231,7 +240,7 @@ class Deadline:
         self.check()
         uri = f'file:{quote(str(path))}?mode=ro' + ('&immutable=1' if standalone else '')
         connection = sqlite3.connect(uri, uri=True,
-                                     timeout=min(1, max(0, self.end - time.monotonic())))
+                                     timeout=min(1, math.ceil(max(0, self.end - time.monotonic()) * 1000) / 1000))
         connection.set_progress_handler(self.progress, 1000)
         return connection
 
@@ -623,7 +632,7 @@ def install_backup_index(root, env, paths, *, preserve_unselected=False):
                 input_text=''.join(path + '\x00' for path in paths), env=env)
     durable_replace(temporary, index)
 
-def git_commit_push(root, cfg, *, expected_head=None):
+def git_commit_push(root, cfg, *, expected_head=None, links=None):
     settings = cfg.get('git', {})
     if not settings.get('enabled', True):
         log('GIT: disabled')
@@ -637,11 +646,16 @@ def git_commit_push(root, cfg, *, expected_head=None):
     log(f'GIT: scope={"all" if all_changes else "paths"}')
     with backup_index(root, allow_staged=all_changes) as env:
         candidates = git_all_paths(root, cfg) if all_changes else git_paths(root, cfg)
+        candidates.extend(name for name in links or {} if name not in candidates)
         paths = git_stage_paths(root, cfg, candidates)
         # An empty path list must never turn into a repository-wide git add -A.
         if paths:
             git_run(root, 'add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul',
                     input_text=''.join(path + '\x00' for path in paths), env=env)
+        for name, revision in (links or {}).items():
+            entry = git_output(root, 'ls-files', '--stage', '-z', '--', name, env=env)
+            if entry != f'160000 {revision} 0\t{name}\x00':
+                raise BackupError(f'Staged submodule does not match verified backup: {name}')
         status = git_run(root, 'diff', '--cached', '--quiet', check=False, env=env)
         if status.returncode == 1:
             git_run(root, 'commit', '-m', settings.get('message', 'backup: snapshot'), env=env)
@@ -655,8 +669,46 @@ def git_commit_push(root, cfg, *, expected_head=None):
                 install_backup_index(root, env, paths, preserve_unselected=True)
     # Retry earlier committed backups even when the snapshot is unchanged.
     branch = settings.get('branch', 'master')
-    git_run(root, 'push', settings.get('remote', 'origin'), f'HEAD:refs/heads/{branch}', timeout=180)
-    log(f'GIT: pushed {git_output(root, "rev-parse", "HEAD")}')
+    revision = git_output(root, 'rev-parse', 'HEAD')
+    for name, expected in (links or {}).items():
+        if git_output(root, 'rev-parse', f'{revision}:{name}') != expected:
+            raise BackupError(f'Committed submodule does not match verified backup: {name}')
+    git_run(root, 'push', settings.get('remote', 'origin'), f'{revision}:refs/heads/{branch}', timeout=180)
+    log(f'GIT: pushed {revision}')
+    return revision
+
+def repository_tree(root, cfg, stack, timeout):
+    if not cfg['git'].get('enabled', True):
+        raise BackupError(f'Dependency backups require Git: {root}')
+    children = cfg.get('dependencies', [])
+    if git_ignored_paths(root, children):
+        raise BackupError(f'Ignored dependency in {root}')
+    for name in children:
+        child = root / name
+        entry = git_output(root, 'ls-tree', '-z', 'HEAD', '--', name)
+        if not entry.startswith('160000 commit ') or not (child / '.git').exists():
+            raise BackupError(f'Expected initialized Git submodule: {child}')
+        if Path(git_output(child, 'rev-parse', '--show-toplevel')).resolve() != child:
+            raise BackupError(f'Dependency root mismatch: {child}')
+        stack.enter_context(repository_lock(child, timeout=timeout))
+        yield from repository_tree(child, load_config(child), stack, timeout)
+    yield root, cfg
+
+def backup_tree(repositories):
+    heads = {path: git_preflight(path, config) for path, config in repositories}
+    verified = {}
+    for path, config in repositories:
+        log(f'BACKUP dependency tree: {path}')
+        links = {name: verified[path / name] for name in config.get('dependencies', [])}
+        backup_all(path, config)
+        revision = git_commit_push(path, config, expected_head=heads[path], links=links)
+        remote = config['git'].get('remote', 'origin')
+        ref = 'refs/heads/' + config['git'].get('branch', 'master')
+        result = git_output(path, 'ls-remote', '--exit-code', remote, ref, timeout=120)
+        if result != f'{revision}\t{ref}':
+            raise BackupError(f'Remote verification failed for {path}')
+        verified[path] = revision
+        log(f'VERIFIED: {path} {revision}')
 
 def check_all(root, cfg, *, strict=False):
     if strict and not cfg.get('databases'):
@@ -709,7 +761,16 @@ def main():
     with repository_lock(root, timeout=args.lock_timeout):
         cfg = load_config(root)
         log(f'{args.command.upper()} repo={root}')
-        if args.command == 'backup':
+        if cfg.get('dependencies') and args.command in ('backup', 'check'):
+            with ExitStack() as stack:
+                repositories = list(repository_tree(root, cfg, stack, args.lock_timeout))
+                if args.command == 'backup':
+                    backup_tree(repositories)
+                else:
+                    for path, config in repositories:
+                        log(f'CHECK repo={path}')
+                        check_all(path, config, strict=args.strict)
+        elif args.command == 'backup':
             head = git_preflight(root, cfg)
             backup_all(root, cfg)
             git_commit_push(root, cfg, expected_head=head)
